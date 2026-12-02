@@ -214,7 +214,7 @@ index 545e691..28a24e5 100644
 -		e = e ? e : rain_nvt_write(NVT_BOOT_RDY, 1);
 +
 +		/* Xóa vùng nhớ PRAM trước khi nạp */
-+		e = rain_fts_write(0x09u, NULL, 0, false);
++		e = 0; /* PRAM chip (86:32): no flash erase 0x09 */
 +		touch_wait(50);
  		if (e) {
 -			return e;
@@ -239,7 +239,7 @@ index 545e691..28a24e5 100644
 +				pkt[3u + i] = fw[off + i];
  			}
 -			touch_wait(10);
-+			e = rain_fts_write(0xbfu, pkt, chunk + 3u, false);
++			e = rain_fts_write(0xaeu, pkt, chunk + 3u, false);
 +			off += chunk;
 +			nf.wrote += chunk;
 +			touch_wait(1);
@@ -252,7 +252,7 @@ index 545e691..28a24e5 100644
 +		e = rain_fts_write(0x07u, NULL, 0, false);
 +		touch_wait(200);
 +		uint8_t cid = 0;
-+		if (!e && !rain_fts_read(FTS_REG_CHIP_ID, &cid, 1) && cid != 0x00u && cid != 0xffu) {
++		if (!e && !rain_fts_read(FTS_REG_CHIP_ID, &cid, 1) && cid >= 0x50u && cid != 0xffu) {
 +			nf.info[0] = cid;
 +			nf.info[4] = (uint8_t)(720u >> 8);
 +			nf.info[5] = (uint8_t)(720u & 0xffu);
@@ -344,7 +344,7 @@ index 545e691..28a24e5 100644
 -	uint8_t v[2] = { 0, 0 };
 -	return !rain_nvt_read(NVT_EVENT_BUF | 0x78u, v, 2) && (uint8_t)(v[0] + v[1]) == 0xffu && v[0] != 0xffu && v[0] != 0;
 +	uint8_t cid = 0;
-+	return !rain_fts_read(FTS_REG_CHIP_ID, &cid, 1) && cid != 0x00u && cid != 0xffu;
++	return !rain_fts_read(FTS_REG_CHIP_ID, &cid, 1) && cid >= 0x50u && cid != 0xffu;
  }
  
  static void
