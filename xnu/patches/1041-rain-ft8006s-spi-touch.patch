@@ -412,10 +412,13 @@ index 545e691..28a24e5 100644
  			}
  			if (errs > 1000) {
  				printf("RAIN TOUCH: giving up after %u read errors\n", errs);
-@@ -1583,25 +1535,34 @@ rain_touch_run(unsigned stop)
+@@ -1583,25 +1535,37 @@ rain_touch_run(unsigned stop)
  		}
  		errs = 0;
  		nf.polls++;
++		if (nf.polls == 2500u || (nf.polls % 3000u == 0u && nf.downs == 0u)) {
++			printf("RAIN TOUCH: status polls=%u err=%d wrote=%u cid=%02x bid=%02x:%02x pd=%02x %02x %02x\n", nf.polls, nf.err, nf.wrote, nf.info[0], nf.rst[0], nf.rst[1], pd[0], pd[1], pd[2]);
++		}
 +		unsigned npts = pd[2] & 0x0fu;
 +		if (npts > 0 && npts <= TOUCH_MAX && nf.t3_empty < 3) {
 +			nf.t3_empty++;
@@ -457,7 +460,7 @@ index 545e691..28a24e5 100644
  				if (!nf.t3_frames) {
  					nf.t3_x0 = px;
  					nf.t3_y0 = py;
-@@ -1609,7 +1570,7 @@ rain_touch_run(unsigned stop)
+@@ -1609,7 +1573,7 @@ rain_touch_run(unsigned stop)
  				nf.t3_x1 = px;
  				nf.t3_y1 = py;
  			}
@@ -466,7 +469,7 @@ index 545e691..28a24e5 100644
  			if (!nf.downs++) {
  				nf.fx = px;
  				nf.fy = py;
-@@ -1784,15 +1745,10 @@ rain_touch_probe(void)
+@@ -1784,15 +1748,10 @@ rain_touch_probe(void)
  		rn.err = e;
  		return;
  	}
@@ -486,7 +489,7 @@ index 545e691..28a24e5 100644
  	}
  	rn.stage = "done";
  }
-@@ -1875,8 +1831,11 @@ touch_thread(void *arg, wait_result_t result)
+@@ -1875,8 +1834,11 @@ touch_thread(void *arg, wait_result_t result)
  		uint32_t stop = 0;
  		(void)PE_parse_boot_argn("raintouchpanic", &stop, sizeof(stop));
  		rain_touch_probe();
