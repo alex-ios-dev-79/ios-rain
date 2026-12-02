@@ -34,7 +34,7 @@ index 545e691..28a24e5 100644
 +#define FTS_REG_BOOT_ID      0x90u
 +#define FTS_REG_SOFT_RST     0xfcu
 +#define FTS_REG_TOUCH_DATA   0x00u
-+#define FTS_CHUNK            256u
++#define FTS_CHUNK            128u
  
  static struct {
  	uint32_t fwpa, fwlen, nparts, tries, wrote;
@@ -43,7 +43,7 @@ index 545e691..28a24e5 100644
  	uint32_t reloads, reload_fail;
  	int err;
  	uint8_t rst[5], crcflag;
-@@ -1305,136 +1298,118 @@ static struct {
+@@ -1305,136 +1298,121 @@ static struct {
  	uint8_t info[12];
  	uint32_t polls, downs, fx, fy, lx, ly;
  	uint8_t raw[7];
@@ -71,7 +71,7 @@ index 545e691..28a24e5 100644
 -	int e = rain_nvt_page(addr);
 -	if (e) {
 -		return e;
-+	if (len + 4u > RM_TXMAX) {
++	if (len + 7u > RM_TXMAX) {
 +		return -22;
  	}
 -	buf[0] = (uint8_t)((addr & 0x7fu) | 0x80u);
@@ -81,11 +81,14 @@ index 545e691..28a24e5 100644
 +	buf[1] = FTS_CMD_WRITE;
 +	buf[2] = (uint8_t)((len >> 8) & 0xffu);
 +	buf[3] = (uint8_t)(len & 0xffu);
++	buf[4] = 0;
++	buf[5] = 0;
++	buf[6] = 0;
 +	for (unsigned i = 0; i < len; i++) {
-+		buf[4u + i] = device_src ? ((const volatile uint8_t *)data)[i] : data[i];
++		buf[7u + i] = device_src ? ((const volatile uint8_t *)data)[i] : data[i];
  	}
 -	return rain_spi(RAIN_OP_TX, buf, NULL, len + 1u);
-+	return rain_spi(RAIN_OP_TX, buf, NULL, len + 4u);
++	return rain_spi(RAIN_OP_TX, buf, NULL, len + 7u);
  }
  
 -static uint32_t
@@ -95,7 +98,7 @@ index 545e691..28a24e5 100644
  {
 -	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 +	static uint8_t tx[RM_TXMAX], rx[RM_TXMAX];
-+	unsigned total = len + 5u; /* 4-byte header + 1 dummy byte + len payload */
++	unsigned total = len + 7u; /* 4-byte header + 3 dummy bytes + len payload */
 +	if (total > RM_TXMAX) {
 +		return -22;
 +	}
@@ -106,7 +109,7 @@ index 545e691..28a24e5 100644
 +	tx[3] = (uint8_t)(len & 0xffu);
 +	int e = rain_spi(RAIN_OP_FULL, tx, rx, total);
 +	if (!e && out && len) {
-+		memcpy(out, rx + 5u, len);
++		memcpy(out, rx + 7u, len);
 +	}
 +	return e;
  }
@@ -266,7 +269,7 @@ index 545e691..28a24e5 100644
  		e = -53;
  	}
  	return e;
-@@ -1446,56 +1421,34 @@ rain_nvt_bringup(void)
+@@ -1446,56 +1424,34 @@ rain_nvt_bringup(void)
  	DTEntry mm;
  	void const *prop = NULL;
  	unsigned int psize = 0;
@@ -331,7 +334,7 @@ index 545e691..28a24e5 100644
  static volatile int rain_panel_off, rain_panel_woke;
  
  void rain_touch_panel(int on);
-@@ -1510,30 +1463,27 @@ rain_touch_panel(int on)
+@@ -1510,30 +1466,27 @@ rain_touch_panel(int on)
  }
  
  static bool
@@ -370,7 +373,7 @@ index 545e691..28a24e5 100644
  	unsigned errs = 0, tick = 0, dead = 0;
  	uint32_t fit = 1;
  	(void)PE_parse_boot_argn("sweetfb_fit", &fit, sizeof(fit));
-@@ -1546,9 +1496,8 @@ rain_touch_run(unsigned stop)
+@@ -1546,9 +1499,8 @@ rain_touch_run(unsigned stop)
  			crop = 0;
  		}
  	}
@@ -382,7 +385,7 @@ index 545e691..28a24e5 100644
  	for (;;) {
  		int x[TOUCH_MAX] = { 0 }, y[TOUCH_MAX] = { 0 };
  		uint32_t mask = 0;
-@@ -1559,20 +1508,20 @@ rain_touch_run(unsigned stop)
+@@ -1559,20 +1511,20 @@ rain_touch_run(unsigned stop)
  		}
  		if (rain_panel_woke) {
  			rain_panel_woke = 0;
@@ -409,11 +412,15 @@ index 545e691..28a24e5 100644
  			}
  			if (errs > 1000) {
  				printf("RAIN TOUCH: giving up after %u read errors\n", errs);
-@@ -1583,25 +1532,30 @@ rain_touch_run(unsigned stop)
+@@ -1583,25 +1535,34 @@ rain_touch_run(unsigned stop)
  		}
  		errs = 0;
  		nf.polls++;
 +		unsigned npts = pd[2] & 0x0fu;
++		if (npts > 0 && npts <= TOUCH_MAX && nf.t3_empty < 3) {
++			nf.t3_empty++;
++			printf("RAIN TOUCH: raw npts=%u hdr=%02x %02x %02x pt0=%02x %02x %02x %02x\n", npts, pd[0], pd[1], pd[2], pd[3], pd[4], pd[5], pd[6]);
++		}
 +		if (npts > TOUCH_MAX) {
 +			npts = 0;
 +		}
@@ -450,7 +457,7 @@ index 545e691..28a24e5 100644
  				if (!nf.t3_frames) {
  					nf.t3_x0 = px;
  					nf.t3_y0 = py;
-@@ -1609,7 +1563,7 @@ rain_touch_run(unsigned stop)
+@@ -1609,7 +1570,7 @@ rain_touch_run(unsigned stop)
  				nf.t3_x1 = px;
  				nf.t3_y1 = py;
  			}
@@ -459,7 +466,7 @@ index 545e691..28a24e5 100644
  			if (!nf.downs++) {
  				nf.fx = px;
  				nf.fy = py;
-@@ -1784,15 +1738,10 @@ rain_touch_probe(void)
+@@ -1784,15 +1745,10 @@ rain_touch_probe(void)
  		rn.err = e;
  		return;
  	}
@@ -479,7 +486,7 @@ index 545e691..28a24e5 100644
  	}
  	rn.stage = "done";
  }
-@@ -1875,8 +1824,11 @@ touch_thread(void *arg, wait_result_t result)
+@@ -1875,8 +1831,11 @@ touch_thread(void *arg, wait_result_t result)
  		uint32_t stop = 0;
  		(void)PE_parse_boot_argn("raintouchpanic", &stop, sizeof(stop));
  		rain_touch_probe();
