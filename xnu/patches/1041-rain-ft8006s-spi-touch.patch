@@ -1,14 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AleX10019 <alex@ios-rain>
 Date: Wed, 2 Dec 2026 10:35:00 +0700
-Subject: [PATCH] rain-1041: add FocalTech FT8006S SPI touch support for Xinli panel
+Subject: [PATCH] rain-1041: FocalTech FT8006S-AA SPI touch (boot ROM RAM download with ECC) for the Xinli panel
 
 ---
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
 index 545e691..28a24e5 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -1279,25 +1279,18 @@ rain_nvt_read(uint32_t addr, uint8_t *out, unsigned n)
+@@ -1279,25 +1279,35 @@ rain_nvt_read(uint32_t addr, uint8_t *out, unsigned n)
  	return e;
  }
  
@@ -27,35 +27,49 @@ index 545e691..28a24e5 100644
 -#define NVT_CRC_FLAG     0x3f133u
 -#define NVT_CHUNK        4096u
 -#define NVT_MAXPART      24u
-+/* ---- FocalTech FT8006S SPI driver (Redmi 10C replacement panel, Xinli 128KB PRAM) ---- */
++/* ---- FocalTech FT8006S-AA SPI driver (Redmi 10C Xinli panel: RAM-only TDDI, firmware is downloaded every boot) ---- */
 +#define FTS_CMD_WRITE        0x00u
 +#define FTS_CMD_READ         0x80u
 +#define FTS_REG_CHIP_ID      0xa3u
++#define FTS_REG_CHIP_ID2     0xa4u
 +#define FTS_REG_BOOT_ID      0x90u
 +#define FTS_REG_SOFT_RST     0xfcu
 +#define FTS_REG_TOUCH_DATA   0x00u
++/* boot ROM commands (FocalTech vendor driver, focaltech_flash.c / FT8722 SPI port) */
++#define FTS_BOOT_START       0x55u    /* handshake, then 0x90 reads the boot ID */
++#define FTS_BOOT_RESET       0x07u    /* reset to boot ROM. NOT the "run the firmware" command */
++#define FTS_BOOT_START_APP   0x08u    /* remap + run what is in RAM */
++#define FTS_BOOT_SET_ADDR    0xadu    /* 24-bit RAM address for the next 0xAE */
++#define FTS_BOOT_WRITE       0xaeu
++#define FTS_BOOT_ECC         0xccu    /* [addr(3) len(3)] */
++#define FTS_BOOT_ECC_READ    0xcdu    /* CRC16 (poly 0x8408), 2 bytes big endian */
++#define FTS_BOOT_ECC_FINISH  0xceu    /* reads 0xA5 when the ROM is done */
++#define FTS_ECC_DONE         0xa5u
++#define FTS_ROM_ID_H         0x86u
++#define FTS_ROM_ID_L         0x32u
++#define FTS_APP_ID_H         0x86u    /* reg 0xA3 once the firmware runs (chip id 0x86xx) */
 +#define FTS_CHUNK            128u
++#define FTS_CS_GAP_US        150u     /* vendor driver: CS stays high 150 us between transactions */
++#define FTS_DRAM_BASE        0xd00000u
++#define FTS_NLAYOUT          4u
  
  static struct {
  	uint32_t fwpa, fwlen, nparts, tries, wrote;
--	const volatile uint8_t *fw;           /* mapped firmware image, kept for reloads */
-+	const volatile uint8_t *fw;
+ 	const volatile uint8_t *fw;           /* mapped firmware image, kept for reloads */
  	uint32_t reloads, reload_fail;
  	int err;
  	uint8_t rst[5], crcflag;
-@@ -1305,136 +1298,121 @@ static struct {
+@@ -1305,136 +1315,281 @@ static struct {
  	uint8_t info[12];
  	uint32_t polls, downs, fx, fy, lx, ly;
  	uint8_t raw[7];
--	/* raintouchpanic=3: 3 s of statistics from the first contact */
+ 	/* raintouchpanic=3: 3 s of statistics from the first contact */
  	uint32_t t3_frames, t3_max, t3_ids, t3_empty;
--	uint8_t t3_first[18];             /* first frame: up to 3 valid records */
--	uint32_t t3_x0, t3_y0, t3_x1, t3_y1;   /* finger id 1: first and last panel position */
-+	uint8_t t3_first[18];
-+	uint32_t t3_x0, t3_y0, t3_x1, t3_y1;
+ 	uint8_t t3_first[18];             /* first frame: up to 3 valid records */
+ 	uint32_t t3_x0, t3_y0, t3_x1, t3_y1;   /* finger id 1: first and last panel position */
  } nf;
  
- static int
+-static int
 -rain_nvt_page(uint32_t addr)
 -{
 -	uint8_t page[3] = { 0xff, (uint8_t)(addr >> 15), (uint8_t)(addr >> 7) };
@@ -65,59 +79,28 @@ index 545e691..28a24e5 100644
 -/* page select, then addr[6:0]|0x80 followed by data (len <= RM_TXMAX - 1) */
 -static int
 -rain_nvt_wbytes(uint32_t addr, const uint8_t *data, unsigned len, bool device_src)
-+rain_fts_write(uint8_t reg, const uint8_t *data, unsigned len, bool device_src)
- {
- 	static uint8_t buf[RM_TXMAX];
+-{
+-	static uint8_t buf[RM_TXMAX];
 -	int e = rain_nvt_page(addr);
 -	if (e) {
 -		return e;
-+	if (len + 7u > RM_TXMAX) {
-+		return -22;
- 	}
+-	}
 -	buf[0] = (uint8_t)((addr & 0x7fu) | 0x80u);
 -	for (unsigned i = 0; i < len; i++) {      /* byte copy: the firmware sits in device-mapped memory */
 -		buf[1 + i] = device_src ? ((const volatile uint8_t *)data)[i] : data[i];
-+	buf[0] = reg;
-+	buf[1] = FTS_CMD_WRITE;
-+	buf[2] = (uint8_t)((len >> 8) & 0xffu);
-+	buf[3] = (uint8_t)(len & 0xffu);
-+	buf[4] = 0;
-+	buf[5] = 0;
-+	buf[6] = 0;
-+	for (unsigned i = 0; i < len; i++) {
-+		buf[7u + i] = device_src ? ((const volatile uint8_t *)data)[i] : data[i];
- 	}
+-	}
 -	return rain_spi(RAIN_OP_TX, buf, NULL, len + 1u);
-+	return rain_spi(RAIN_OP_TX, buf, NULL, len + 7u);
- }
- 
+-}
+-
 -static uint32_t
 -le32(const volatile uint8_t *p)
-+static int
-+rain_fts_read(uint8_t reg, uint8_t *out, unsigned len)
- {
+-{
 -	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-+	static uint8_t tx[RM_TXMAX], rx[RM_TXMAX];
-+	unsigned total = len + 7u; /* 4-byte header + 3 dummy bytes + len payload */
-+	if (total > RM_TXMAX) {
-+		return -22;
-+	}
-+	memset(tx, 0, total);
-+	tx[0] = reg;
-+	tx[1] = FTS_CMD_READ;
-+	tx[2] = (uint8_t)((len >> 8) & 0xffu);
-+	tx[3] = (uint8_t)(len & 0xffu);
-+	int e = rain_spi(RAIN_OP_FULL, tx, rx, total);
-+	if (!e && out && len) {
-+		memcpy(out, rx + 7u, len);
-+	}
-+	return e;
- }
- 
- static int
+-}
+-
+-static int
 -rain_nvt_download(const volatile uint8_t *fw, uint32_t fwlen)
-+rain_fts_download(const volatile uint8_t *fw, uint32_t fwlen)
- {
+-{
 -	uint32_t sram[NVT_MAXPART], size[NVT_MAXPART], bin[NVT_MAXPART], crc[2];
 -	uint32_t end = le32(fw), np = 0;
 -	if (fwlen < 0x100u || end > fwlen || (fw[0x20] & 2u)) {
@@ -152,14 +135,11 @@ index 545e691..28a24e5 100644
 -		if (size[i] && bin[i] + size[i] + 1u > fwlen) {
 -			return -52;
 -		}
-+	if (!fw || fwlen < 0x1000u) {
-+		return -50;
- 	}
+-	}
 -
-+	nf.nparts = 1;
- 	int e = 0;
- 	for (nf.tries = 1; nf.tries <= 3; nf.tries++) {
- 		nf.wrote = 0;
+-	int e = 0;
+-	for (nf.tries = 1; nf.tries <= 3; nf.tries++) {
+-		nf.wrote = 0;
 -		/* bootloader reset */
 -		e = rain_nvt_write(RAIN_NVT_RST, 0x69);
 -		touch_wait(5);
@@ -184,27 +164,10 @@ index 545e691..28a24e5 100644
 -				left -= n;
 -				nf.wrote += n;
 -			}
-+		/* Soft reset vào cửa sổ Boot ROM của FT8006S */
-+		uint8_t r1 = 0xaau, r2 = 0x55u;
-+		(void)rain_fts_write(FTS_REG_SOFT_RST, &r1, 1, false);
-+		touch_wait(10);
-+		(void)rain_fts_write(FTS_REG_SOFT_RST, &r2, 1, false);
-+		touch_wait(10);
-+
-+		/* Gửi lệnh bắt tay bootloader 0x55 và đọc ID 0x90 */
-+		e = rain_fts_write(0x55u, NULL, 0, false);
-+		touch_wait(10);
-+		uint8_t bid[2] = { 0, 0 };
-+		if (!e) {
-+			e = rain_fts_read(FTS_REG_BOOT_ID, bid, 2);
- 		}
-+		nf.rst[0] = bid[0];
-+		nf.rst[1] = bid[1];
- 		if (e) {
+-		}
+-		if (e) {
 -			return e;
-+			touch_wait(20);
-+			continue;
- 		}
+-		}
 -		/* enable bld crc, clear reset status, enable fw crc, boot ready */
 -		uint8_t v = 0;
 -		e = rain_nvt_read(NVT_BLD_CRC_EN, &v, 1);
@@ -212,64 +175,297 @@ index 545e691..28a24e5 100644
 -		e = e ? e : rain_nvt_write(NVT_EVENT_BUF | 0x60u, 0x00);
 -		e = e ? e : rain_nvt_write(NVT_EVENT_BUF | 0x50u, 0xae);
 -		e = e ? e : rain_nvt_write(NVT_BOOT_RDY, 1);
-+
-+		/* Xóa vùng nhớ PRAM trước khi nạp */
-+		e = 0; /* PRAM chip (86:32): no flash erase 0x09 */
-+		touch_wait(50);
- 		if (e) {
+-		if (e) {
 -			return e;
-+			continue;
- 		}
+-		}
 -		touch_wait(5);
 -		/* reset state 0xA0..0xAF = firmware up */
 -		for (unsigned r = 0; r <= 10; r++) {
 -			e = rain_nvt_read(NVT_EVENT_BUF | 0x60u, nf.rst, 5);
 -			if (!e && nf.rst[0] >= 0xa0u && nf.rst[0] <= 0xafu) {
 -				return 0;
-+
-+		/* Nạp 128KB firmware vào PRAM qua lệnh 0xBF */
-+		static uint8_t pkt[FTS_CHUNK + 4u];
-+		uint32_t off = 0;
-+		while (off < fwlen && !e) {
-+			uint32_t chunk = (fwlen - off < FTS_CHUNK) ? (fwlen - off) : FTS_CHUNK;
-+			pkt[0] = (uint8_t)((off >> 16) & 0xffu);
-+			pkt[1] = (uint8_t)((off >> 8) & 0xffu);
-+			pkt[2] = (uint8_t)(off & 0xffu);
-+			for (uint32_t i = 0; i < chunk; i++) {
-+				pkt[3u + i] = fw[off + i];
- 			}
+-			}
 -			touch_wait(10);
-+			e = rain_fts_write(0xaeu, pkt, chunk + 3u, false);
-+			off += chunk;
-+			nf.wrote += chunk;
-+			touch_wait(1);
-+		}
-+		if (e) {
-+			continue;
-+		}
-+
-+		/* Khởi động lại chip vào firmware chính */
-+		e = rain_fts_write(0x07u, NULL, 0, false);
-+		touch_wait(200);
-+		uint8_t cid = 0;
-+		if (!e && !rain_fts_read(FTS_REG_CHIP_ID, &cid, 1) && cid >= 0x50u && cid != 0xffu) {
-+			nf.info[0] = cid;
-+			nf.info[4] = (uint8_t)(720u >> 8);
-+			nf.info[5] = (uint8_t)(720u & 0xffu);
-+			nf.info[6] = (uint8_t)(1650u >> 8);
-+			nf.info[7] = (uint8_t)(1650u & 0xffu);
-+			return 0;
- 		}
+-		}
 -		(void)rain_nvt_read(NVT_CRC_FLAG, &nf.crcflag, 1);
 -		uint8_t c4[4] = { 0 };
 -		(void)rain_nvt_read(NVT_R_ILM_CRC, c4, 4);
 -		nf.rilm = le32(c4);
 -		(void)rain_nvt_read(NVT_R_DLM_CRC, c4, 4);
 -		nf.rdlm = le32(c4);
++struct fts_seg {
++	uint32_t src, dst, len;
++};
++
++static struct {
++	bool found;
++	uint32_t comb;                    /* layout << 1 | write style, once one has worked */
++	uint32_t ecc_tp, ecc_host, nattempt;
++	uint8_t fin, cid, cid2;
++	int lasterr;
++} ff;
++
++static int
++rain_fts_write(uint8_t reg, const uint8_t *data, unsigned len, bool device_src)
++{
++	static uint8_t buf[RM_TXMAX];
++	if (len + 7u > RM_TXMAX) {
++		return -22;
++	}
++	/* [reg, ctrl 0x00 = write, len_H, len_L, 3 dummy bytes, payload] */
++	buf[0] = reg;
++	buf[1] = FTS_CMD_WRITE;
++	buf[2] = (uint8_t)((len >> 8) & 0xffu);
++	buf[3] = (uint8_t)(len & 0xffu);
++	buf[4] = 0;
++	buf[5] = 0;
++	buf[6] = 0;
++	for (unsigned i = 0; i < len; i++) {
++		buf[7u + i] = device_src ? ((const volatile uint8_t *)data)[i] : data[i];
++	}
++	int e = rain_spi(RAIN_OP_TX, buf, NULL, len ? len + 7u : 4u);
++	delay(FTS_CS_GAP_US);
++	return e;
++}
++
++static int
++rain_fts_read(uint8_t reg, uint8_t *out, unsigned len)
++{
++	static uint8_t tx[RM_TXMAX], rx[RM_TXMAX];
++	unsigned total = len + 7u;
++	if (total > RM_TXMAX || total > RM_RXMAX) {
++		return -22;
++	}
++	memset(tx, 0, total);
++	tx[0] = reg;
++	tx[1] = FTS_CMD_READ;
++	tx[2] = (uint8_t)((len >> 8) & 0xffu);
++	tx[3] = (uint8_t)(len & 0xffu);
++	int e = rain_spi(RAIN_OP_FULL, tx, rx, total);
++	if (!e && out && len) {
++		memcpy(out, rx + 7u, len);
++	}
++	delay(FTS_CS_GAP_US);
++	return e;
++}
++
++/* CRC16 of the boot ROM's ECC command: 16 shifts per 16-bit big-endian word, poly 0x8408 */
++static uint16_t
++rain_fts_crc(const volatile uint8_t *p, uint32_t len)
++{
++	uint16_t crc = 0;
++	for (uint32_t i = 0; i + 1u < len; i += 2u) {
++		crc ^= (uint16_t)(((uint16_t)p[i] << 8) | p[i + 1u]);
++		for (int j = 0; j < 16; j++) {
++			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0x8408u) : (uint16_t)(crc >> 1);
++		}
++	}
++	return crc;
++}
++
++/*
++ * focaltech_ts_fw_xinli.bin is 128 KB made of two 64 KB halves, each an 8051 image with a vector
++ * table and its own header at +0x100: three {len, ~len} big-endian pairs, ID bytes 86 22 at +0x11e.
++ * Which of them the ROM wants where is not documented for this chip, so every layout is tried
++ * and the boot ROM's ECC (read back over SPI) tells whether the bytes landed:
++ *   0: half A -> RAM 0, half B -> RAM 0xD00000   (FT8722 style: program RAM + data RAM)
++ *   1: half A -> RAM 0 only
++ *   2: the whole file -> RAM 0
++ *   3: half B -> RAM 0 only
++ */
++static unsigned
++rain_fts_layout(unsigned n, const volatile uint8_t *fw, uint32_t fwlen, struct fts_seg *s)
++{
++	uint32_t a = 0, b = 0;
++	if (fwlen >= 0x104u && (uint16_t)((((uint32_t)fw[0x100] << 8) | fw[0x101]) + (((uint32_t)fw[0x102] << 8) | fw[0x103])) == 0xffffu) {
++		a = (((uint32_t)fw[0x100] << 8) | fw[0x101]);
++	}
++	if (fwlen >= 0x10104u && (uint16_t)((((uint32_t)fw[0x10100] << 8) | fw[0x10101]) + (((uint32_t)fw[0x10102] << 8) | fw[0x10103])) == 0xffffu) {
++		b = (((uint32_t)fw[0x10100] << 8) | fw[0x10101]);
++	}
++	a = (a + 1u) & ~1u;
++	b = (b + 1u) & ~1u;
++	if (a > 0x10000u || b > 0x10000u || (b && fwlen < 0x10000u + b)) {
++		return 0;
++	}
++	switch (n) {
++	case 0:
++		if (!a || !b) {
++			return 0;
++		}
++		s[0] = (struct fts_seg){ 0, 0, a };
++		s[1] = (struct fts_seg){ 0x10000u, FTS_DRAM_BASE, b };
++		return 2;
++	case 1:
++		s[0] = (struct fts_seg){ 0, 0, a };
++		return a ? 1 : 0;
++	case 2:
++		s[0] = (struct fts_seg){ 0, 0, fwlen & ~1u };
++		return 1;
++	case 3:
++		s[0] = (struct fts_seg){ 0x10000u, 0, b };
++		return b ? 1 : 0;
++	}
++	return 0;
++}
++
++/*
++ * style 0: 0xAD [addr(3)], then 0xAE [data]          (FT8722 SPI port)
++ * style 1: 0xAE [addr(3) len(2) data]                 (older vendor packet: address inside the payload)
++ */
++static int
++rain_fts_ram_write(uint32_t dst, const volatile uint8_t *src, uint32_t len, unsigned style)
++{
++	static uint8_t pkt[FTS_CHUNK + 8u];
++	int e = 0;
++	for (uint32_t off = 0; off < len && !e;) {
++		uint32_t n = (len - off < FTS_CHUNK) ? (len - off) : FTS_CHUNK, a = dst + off;
++		uint8_t ah[5] = { (uint8_t)(a >> 16), (uint8_t)(a >> 8), (uint8_t)a, (uint8_t)(n >> 8), (uint8_t)n };
++		if (style == 0) {
++			e = rain_fts_write(FTS_BOOT_SET_ADDR, ah, 3, false);
++			for (uint32_t i = 0; i < n; i++) {
++				pkt[i] = src[off + i];
++			}
++			e = e ? e : rain_fts_write(FTS_BOOT_WRITE, pkt, n, false);
++		} else {
++			memcpy(pkt, ah, 5);
++			for (uint32_t i = 0; i < n; i++) {
++				pkt[5u + i] = src[off + i];
++			}
++			e = rain_fts_write(FTS_BOOT_WRITE, pkt, n + 5u, false);
++		}
++		off += n;
++		nf.wrote += n;
++	}
++	return e;
++}
++
++static int
++rain_fts_ecc(uint32_t dst, const volatile uint8_t *src, uint32_t len)
++{
++	uint8_t c[6] = { (uint8_t)(dst >> 16), (uint8_t)(dst >> 8), (uint8_t)dst,
++		         (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len };
++	uint8_t v[2] = { 0, 0 };
++	int e = rain_fts_write(FTS_BOOT_ECC, c, 6, false);
++	if (e) {
++		return e;
++	}
++	touch_wait(2);
++	unsigned i;
++	for (i = 0; i < 500u; i++) {
++		e = rain_fts_read(FTS_BOOT_ECC_FINISH, v, 1);
++		if (e) {
++			return e;
++		}
++		if (v[0] == FTS_ECC_DONE) {
++			break;
++		}
++		touch_wait(1);
++	}
++	ff.fin = v[0];
++	if (i == 500u && v[0] != 0) {
++		return -60;
++	}
++	e = rain_fts_read(FTS_BOOT_ECC_READ, v, 2);
++	if (e) {
++		return e;
++	}
++	ff.ecc_tp = ((uint32_t)v[0] << 8) | v[1];
++	ff.ecc_host = rain_fts_crc(src, len);
++	return ff.ecc_tp == ff.ecc_host ? 0 : -61;
++}
++
++/* One complete attempt: reset into the boot ROM, write + verify every segment, run, wait for the chip ID. */
++static int
++rain_fts_try(const volatile uint8_t *fw, const struct fts_seg *s, unsigned ns, unsigned style)
++{
++	uint8_t id[2] = { 0, 0 }, r;
++	int e = -62;
++	nf.wrote = 0;
++	r = 0xaau;                                    /* leave the application / a previous attempt */
++	(void)rain_fts_write(FTS_REG_SOFT_RST, &r, 1, false);
++	touch_wait(10);
++	r = 0x55u;
++	(void)rain_fts_write(FTS_REG_SOFT_RST, &r, 1, false);
++	touch_wait(100);
++	for (unsigned k = 0; k < 5u; k++) {
++		e = rain_fts_write(FTS_BOOT_START, NULL, 0, false);
++		touch_wait(8);
++		e = e ? e : rain_fts_read(FTS_REG_BOOT_ID, id, 2);
++		if (!e && id[0] == FTS_ROM_ID_H && id[1] == FTS_ROM_ID_L) {
++			break;
++		}
++		if (!e) {
++			(void)rain_fts_write(FTS_BOOT_RESET, NULL, 0, false);   /* some other boot stage: back to the ROM */
++			touch_wait(10);
++			e = -62;
++		}
++	}
++	nf.rst[0] = id[0];
++	nf.rst[1] = id[1];
++	if (e) {
++		return e;
++	}
++	for (unsigned i = 0; i < ns && !e; i++) {
++		e = rain_fts_ram_write(s[i].dst, fw + s[i].src, s[i].len, style);
++		e = e ? e : rain_fts_ecc(s[i].dst, fw + s[i].src, s[i].len);
++	}
++	if (e) {
++		return e;
++	}
++	e = rain_fts_write(FTS_BOOT_START_APP, NULL, 0, false);
++	if (e) {
++		return e;
++	}
++	for (unsigned i = 0; i < 40u; i++) {
++		touch_wait(10);
++		ff.cid = 0;
++		ff.cid2 = 0;
++		if (!rain_fts_read(FTS_REG_CHIP_ID, &ff.cid, 1) && ff.cid == FTS_APP_ID_H) {
++			(void)rain_fts_read(FTS_REG_CHIP_ID2, &ff.cid2, 1);
++			nf.info[0] = ff.cid;
++			nf.info[4] = (uint8_t)(720u >> 8);
++			nf.info[5] = (uint8_t)(720u & 0xffu);
++			nf.info[6] = (uint8_t)(1650u >> 8);
++			nf.info[7] = (uint8_t)(1650u & 0xffu);
++			return 0;
++		}
++	}
++	return -63;
++}
++
++static int
++rain_fts_download(const volatile uint8_t *fw, uint32_t fwlen)
++{
++	if (!fw || fwlen < 0x1000u) {
++		return -50;
++	}
++	int e = -53;
++	for (nf.tries = 1; nf.tries <= FTS_NLAYOUT * 2u; nf.tries++) {
++		uint32_t comb = ff.found ? ff.comb : nf.tries - 1u;
++		struct fts_seg s[2];
++		unsigned ns = rain_fts_layout(comb >> 1, fw, fwlen, s);
++		if (ns) {
++			nf.nparts = ns;
++			ff.nattempt++;
++			ff.lasterr = rain_fts_try(fw, s, ns, comb & 1u);
++			printf("RAIN TOUCH: fts try %u layout=%u style=%u err=%d wrote=%u bid=%02x:%02x ecc tp=%04x host=%04x fin=%02x cid=%02x:%02x\n",
++			    ff.nattempt, comb >> 1, comb & 1u, ff.lasterr, nf.wrote, nf.rst[0], nf.rst[1],
++			    ff.ecc_tp, ff.ecc_host, ff.fin, ff.cid, ff.cid2);
++			if (!ff.lasterr) {
++				ff.found = true;
++				ff.comb = comb;
++				return 0;
++			}
++		}
++		if (ff.found) {                       /* the known good combination failed: search everything again */
++			ff.found = false;
++			nf.tries = 0;
++		}
  		e = -53;
  	}
  	return e;
-@@ -1446,56 +1424,34 @@ rain_nvt_bringup(void)
+@@ -1446,56 +1601,34 @@ rain_nvt_bringup(void)
  	DTEntry mm;
  	void const *prop = NULL;
  	unsigned int psize = 0;
@@ -334,7 +530,7 @@ index 545e691..28a24e5 100644
  static volatile int rain_panel_off, rain_panel_woke;
  
  void rain_touch_panel(int on);
-@@ -1510,30 +1466,27 @@ rain_touch_panel(int on)
+@@ -1510,30 +1643,27 @@ rain_touch_panel(int on)
  }
  
  static bool
@@ -373,7 +569,7 @@ index 545e691..28a24e5 100644
  	unsigned errs = 0, tick = 0, dead = 0;
  	uint32_t fit = 1;
  	(void)PE_parse_boot_argn("sweetfb_fit", &fit, sizeof(fit));
-@@ -1546,9 +1499,8 @@ rain_touch_run(unsigned stop)
+@@ -1546,9 +1676,8 @@ rain_touch_run(unsigned stop)
  			crop = 0;
  		}
  	}
@@ -385,7 +581,7 @@ index 545e691..28a24e5 100644
  	for (;;) {
  		int x[TOUCH_MAX] = { 0 }, y[TOUCH_MAX] = { 0 };
  		uint32_t mask = 0;
-@@ -1559,20 +1511,20 @@ rain_touch_run(unsigned stop)
+@@ -1559,20 +1688,20 @@ rain_touch_run(unsigned stop)
  		}
  		if (rain_panel_woke) {
  			rain_panel_woke = 0;
@@ -412,12 +608,12 @@ index 545e691..28a24e5 100644
  			}
  			if (errs > 1000) {
  				printf("RAIN TOUCH: giving up after %u read errors\n", errs);
-@@ -1583,25 +1535,37 @@ rain_touch_run(unsigned stop)
+@@ -1583,25 +1712,37 @@ rain_touch_run(unsigned stop)
  		}
  		errs = 0;
  		nf.polls++;
 +		if (nf.polls == 2500u || (nf.polls % 3000u == 0u && nf.downs == 0u)) {
-+			printf("RAIN TOUCH: status polls=%u err=%d wrote=%u cid=%02x bid=%02x:%02x pd=%02x %02x %02x\n", nf.polls, nf.err, nf.wrote, nf.info[0], nf.rst[0], nf.rst[1], pd[0], pd[1], pd[2]);
++			printf("RAIN TOUCH: status polls=%u err=%d lasterr=%d wrote=%u cid=%02x:%02x bid=%02x:%02x ecc=%04x/%04x fin=%02x pd=%02x %02x %02x\n", nf.polls, nf.err, ff.lasterr, nf.wrote, ff.cid, ff.cid2, nf.rst[0], nf.rst[1], ff.ecc_tp, ff.ecc_host, ff.fin, pd[0], pd[1], pd[2]);
 +		}
 +		unsigned npts = pd[2] & 0x0fu;
 +		if (npts > 0 && npts <= TOUCH_MAX && nf.t3_empty < 3) {
@@ -460,7 +656,7 @@ index 545e691..28a24e5 100644
  				if (!nf.t3_frames) {
  					nf.t3_x0 = px;
  					nf.t3_y0 = py;
-@@ -1609,7 +1573,7 @@ rain_touch_run(unsigned stop)
+@@ -1609,7 +1750,7 @@ rain_touch_run(unsigned stop)
  				nf.t3_x1 = px;
  				nf.t3_y1 = py;
  			}
@@ -469,7 +665,7 @@ index 545e691..28a24e5 100644
  			if (!nf.downs++) {
  				nf.fx = px;
  				nf.fy = py;
-@@ -1784,15 +1748,10 @@ rain_touch_probe(void)
+@@ -1784,15 +1925,10 @@ rain_touch_probe(void)
  		rn.err = e;
  		return;
  	}
@@ -489,7 +685,7 @@ index 545e691..28a24e5 100644
  	}
  	rn.stage = "done";
  }
-@@ -1875,8 +1834,11 @@ touch_thread(void *arg, wait_result_t result)
+@@ -1875,8 +2011,11 @@ touch_thread(void *arg, wait_result_t result)
  		uint32_t stop = 0;
  		(void)PE_parse_boot_argn("raintouchpanic", &stop, sizeof(stop));
  		rain_touch_probe();
