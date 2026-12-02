@@ -1,6 +1,14 @@
---- a/bsd/dev/sweet_touch.c	2026-12-01 22:53:57.253137111 +0700
-+++ b/bsd/dev/sweet_touch.c	2026-12-01 22:53:57.267137045 +0700
-@@ -1279,25 +1279,18 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AleX10019 <alex@ios-rain>
+Date: Wed, 2 Dec 2026 10:35:00 +0700
+Subject: [PATCH] rain-1041: add FocalTech FT8006S SPI touch support for Xinli panel
+
+---
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 545e691..28a24e5 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1279,25 +1279,18 @@ rain_nvt_read(uint32_t addr, uint8_t *out, unsigned n)
  	return e;
  }
  
@@ -35,7 +43,7 @@
  	uint32_t reloads, reload_fail;
  	int err;
  	uint8_t rst[5], crcflag;
-@@ -1305,136 +1298,118 @@
+@@ -1305,136 +1298,118 @@ static struct {
  	uint8_t info[12];
  	uint32_t polls, downs, fx, fy, lx, ly;
  	uint8_t raw[7];
@@ -258,7 +266,7 @@
  		e = -53;
  	}
  	return e;
-@@ -1446,55 +1421,34 @@
+@@ -1446,56 +1421,34 @@ rain_nvt_bringup(void)
  	DTEntry mm;
  	void const *prop = NULL;
  	unsigned int psize = 0;
@@ -303,7 +311,8 @@
 -/*
 - * C11: the driver loop. 10 fingers of 6 bytes at EVENT_BUF: id (1..10) << 3 | status
 - * (1 enter, 2 move), x[11:4], y[11:4], x[3:0] << 4 | y[3:0]. Panel pixels 720x1650.
-- * iOS's 1125x2436 canvas is drawn into 720x1559 at y = 45 (sweetfb_fit); sweet_hid_touch
+- * iOS's 1125x2436 canvas is drawn into 720x1559 at y = 45 (sweetfb_fit=1) or stretched to all
+- * 720x1650 (sweetfb_fit=2: no bars); sweet_hid_touch
 - * wants 1080x2400 panel pixels and adds the canvas origin (20, 18) itself (SweetHID.cpp).
 - */
  static void rain_touch_report(void);
@@ -322,7 +331,7 @@
  static volatile int rain_panel_off, rain_panel_woke;
  
  void rain_touch_panel(int on);
-@@ -1509,34 +1463,30 @@
+@@ -1510,30 +1463,27 @@ rain_touch_panel(int on)
  }
  
  static bool
@@ -359,6 +368,12 @@
 -	uint8_t pd[60];
 +	uint8_t pd[64];
  	unsigned errs = 0, tick = 0, dead = 0;
+ 	uint32_t fit = 1;
+ 	(void)PE_parse_boot_argn("sweetfb_fit", &fit, sizeof(fit));
+@@ -1546,9 +1496,8 @@ rain_touch_run(unsigned stop)
+ 			crop = 0;
+ 		}
+ 	}
 -	rn.stage = "nvt run";
 -	printf("RAIN TOUCH: firmware %02x up, %ux%u, polling every 10 ms\n", nf.info[0],
 -	    ((uint32_t)nf.info[4] << 8) | nf.info[5], ((uint32_t)nf.info[6] << 8) | nf.info[7]);
@@ -367,7 +382,7 @@
  	for (;;) {
  		int x[TOUCH_MAX] = { 0 }, y[TOUCH_MAX] = { 0 };
  		uint32_t mask = 0;
-@@ -1547,20 +1497,20 @@
+@@ -1559,20 +1508,20 @@ rain_touch_run(unsigned stop)
  		}
  		if (rain_panel_woke) {
  			rain_panel_woke = 0;
@@ -394,7 +409,7 @@
  			}
  			if (errs > 1000) {
  				printf("RAIN TOUCH: giving up after %u read errors\n", errs);
-@@ -1571,25 +1521,30 @@
+@@ -1583,25 +1532,30 @@ rain_touch_run(unsigned stop)
  		}
  		errs = 0;
  		nf.polls++;
@@ -418,8 +433,8 @@
 +			if (id >= TOUCH_MAX || (event != 0u && event != 2u) || px > 719u || py > 1649u) {
  				continue;
  			}
- 			int hx = (int)(px * 1125u / 720u) - 20;
- 			int hy = (py < 45 ? 0 : (int)((py - 45u) * 2436u / 1559u)) - 18;
+ 			int hx = (int)((px + crop) * 1125u / (720u + 2 * crop)) - 20;
+ 			int hy = (py < top ? 0 : (int)((py - top) * 2436u / high)) - 18;
 -			x[id - 1] = hx < 0 ? 0 : (hx > 1079 ? 1079 : hx);
 -			y[id - 1] = hy < 0 ? 0 : (hy > 2399 ? 2399 : hy);
 +			x[id] = hx < 0 ? 0 : (hx > 1079 ? 1079 : hx);
@@ -435,7 +450,7 @@
  				if (!nf.t3_frames) {
  					nf.t3_x0 = px;
  					nf.t3_y0 = py;
-@@ -1597,7 +1552,7 @@
+@@ -1609,7 +1563,7 @@ rain_touch_run(unsigned stop)
  				nf.t3_x1 = px;
  				nf.t3_y1 = py;
  			}
@@ -444,7 +459,7 @@
  			if (!nf.downs++) {
  				nf.fx = px;
  				nf.fy = py;
-@@ -1772,15 +1727,10 @@
+@@ -1784,15 +1738,10 @@ rain_touch_probe(void)
  		rn.err = e;
  		return;
  	}
@@ -464,7 +479,7 @@
  	}
  	rn.stage = "done";
  }
-@@ -1863,8 +1813,11 @@
+@@ -1875,8 +1824,11 @@ touch_thread(void *arg, wait_result_t result)
  		uint32_t stop = 0;
  		(void)PE_parse_boot_argn("raintouchpanic", &stop, sizeof(stop));
  		rain_touch_probe();
